@@ -26,6 +26,7 @@ export type ModelCatalogItem = {
 };
 
 function parsePrice(value: string | number | null | undefined): number | null {
+  if (value == null || (typeof value === "string" && !value.trim())) return null;
   const parsed = typeof value === "number" ? value : Number(value);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
@@ -96,7 +97,7 @@ export async function getModelCatalog(): Promise<ModelCatalogItem[]> {
 /** The Arena currently exposes only free OpenRouter models for generation. */
 export async function getFreeModels(): Promise<ModelCatalogItem[]> {
   const models = await getModelCatalog();
-  return models.filter((model) => model.pricing.isFree);
+  return models.filter((model) => model.pricing.isFree && model.id !== "openrouter/free");
 }
 
 export function getDefaultTrio(models: ModelCatalogItem[]): ModelCatalogItem[] {

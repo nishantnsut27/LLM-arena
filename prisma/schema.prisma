@@ -28,6 +28,8 @@ model Thread {
   updatedAt DateTime  @updatedAt
   userId    String?
   user      User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
+  isPublic  Boolean   @default(false)
+  guestTrial GuestTrial?
   turns     Turn[]
 
   @@index([userId])
@@ -40,6 +42,7 @@ model Turn {
   thread    Thread   @relation(fields: [threadId], references: [id], onDelete: Cascade)
   prompt    String
   createdAt DateTime @default(now())
+  isImported Boolean @default(false)
 
   responses ModelResponse[]
   vote      Vote?
@@ -48,13 +51,23 @@ model Turn {
   @@index([createdAt])
 }
 
+enum ModelResponseStatus {
+  pending
+  streaming
+  complete
+  failed
+}
+
 model ModelResponse {
   id                String   @id @default(cuid())
   turnId            String
   turn              Turn     @relation(fields: [turnId], references: [id], onDelete: Cascade)
   modelId           String
   modelNameSnapshot String
-  status            String   // "streaming" | "complete" | "failed"
+  status            ModelResponseStatus
+  attemptId         String?
+  startedAt         DateTime?
+  failureCode       String?
   text              String?
   timeToFirstToken  Int?
   tokensPerSecond   Float?
@@ -77,9 +90,23 @@ model Vote {
   userId        String?
   user          User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
   winnerModelId String
+  participantModelIds String[] @default([])
   createdAt     DateTime @default(now())
 
   @@index([userId])
   @@index([winnerModelId])
   @@index([createdAt])
+}
+
+model GuestTrial {
+  browserHash    String    @id
+  threadId       String?   @unique
+  thread         Thread?   @relation(fields: [threadId], references: [id], onDelete: SetNull)
+  voteTokenHash  String?
+  voteExpiresAt  DateTime?
+}
+
+model ProviderCooldown {
+  scope   String   @id
+  retryAt DateTime
 }

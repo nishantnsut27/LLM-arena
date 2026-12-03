@@ -1,135 +1,92 @@
-import { auth } from "@clerk/nextjs/server";
-import { notFound, forbidden } from "next/navigation";
-import { prisma } from "@/lib/db";
-import { TurnView, type TurnData } from "@/features/arena/components/turn-view";
+import { request, slidingWindow } from "@arcjet/next";
+import { forbidden, notFound } from "next/navigation";
+import type { Metadata } from "next";
 import { ArenaComposer } from "@/features/arena/components/arena-composer";
-import { getFreeModels } from "@/lib/infrastructure/model-catalog";
+import { TurnView, type TurnData } from "@/features/arena/components/turn-view";
+import { ThreadSharing } from "@/features/arena/components/thread-sharing";
+import { generationErrorCode } from "@/features/arena/arena-errors";
+import { canReadBattle, ownsBattle } from "@/lib/arena-access";
+import { expireStaleResponses } from "@/lib/arena-battles";
+import { getArenaViewer } from "@/lib/arena-viewer";
 import { aj } from "@/lib/arcjet";
-import { slidingWindow } from "@arcjet/next";
-import { headers } from "next/headers";
+import { prisma } from "@/lib/db";
+import { getFreeModels } from "@/lib/infrastructure/model-catalog";
 
-/**
- * A saved thread, and the URL that feature 8 shares. Anyone can open this link
- * and see the thread, signed in or not: `notFound()` is the only gate.
- *
- * `isOwner` controls two things:
- * 1. Whether StreamingModelResponseCard fires (non-owners never trigger a stream,
- *    they just see the stored text from the DB)
- * 2. Whether the chat composer renders (only owner can continue the thread)
- *
- * Any signed-in user can vote on any thread — the vote button is shown to all
- * signed-in users. Unsigned users see a "please login" prompt.
- */
+export const metadata: Metadata = { title: "Battle", robots: { index: false, follow: false } };
+
+const threadProtection = aj.withRule(slidingWindow({ mode: "LIVE", interval: "60s", max: 60 }));
+
 export default async function ThreadPage({ params }: { params: Promise<{ id: string }> }) {
-  const { id: threadId } = await params;
-  const { userId: clerkId } = await auth();
+  const [{ id: threadId }, viewer, decision] = await Promise.all([
+    params,
+    getArenaViewer(),
+    request().then((incoming) => threadProtection.protect(incoming)),
+  ]);
+  if (decision.isDenied()) forbidden();
 
-  // Create a synthetic Request to run Arcjet in a Server Component
-  const req = new Request(`https://llm-arena.com/t/${threadId}`, {
-    headers: await headers()
-  });
-
-  // Apply base rules (Shield, Bot Detection) + route-specific Rate Limiting (IP-based, generous)
-  const decision = await aj
-    .withRule(
-      slidingWindow({
-        mode: "LIVE",
-        interval: "60s",
-        max: 60, // Generous limit for public link viewing
-      })
-    )
-    .protect(req);
-
-  if (decision.isDenied()) {
-    forbidden();
-  }
-  
-  // Find the thread
   const thread = await prisma.thread.findUnique({
     where: { id: threadId },
-    include: {
-      turns: {
-        orderBy: { createdAt: "asc" },
-        include: {
-          responses: true,
-          vote: true
-        }
-      }
-    }
+    select: { id: true, userId: true, isPublic: true, guestTrial: { select: { browserHash: true } } },
   });
+  if (!thread || !canReadBattle(viewer, thread)) notFound();
 
-  if (!thread) notFound();
+  const owner = ownsBattle(viewer, thread);
+  if (owner) await expireStaleResponses(thread.id);
 
-  const catalog = await getFreeModels();
-
-  // Determine if the current viewer is the thread owner.
-  // Only the owner can continue the thread AND trigger live streaming.
-  // A non-owner always sees stored DB text (no stream re-triggered).
-  let isOwner = false;
-  if (clerkId) {
-    const dbUser = await prisma.user.findUnique({ where: { clerkId } });
-    if (dbUser && thread.userId === dbUser.id) {
-      isOwner = true;
-    } else if (!thread.userId) {
-      // Thread was created by an anonymous user — treat the current viewer as owner
-      isOwner = true;
-    }
-  } else if (!thread.userId) {
-    // Both thread and viewer are anonymous — allow streaming
-    isOwner = true;
-  }
-
-  const turns: TurnData[] = thread.turns.map(turn => ({
+  const [storedTurns, catalog] = await Promise.all([
+    prisma.turn.findMany({
+      where: { threadId },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      include: {
+        responses: { orderBy: [{ createdAt: "asc" }, { id: "asc" }] },
+        vote: { select: { winnerModelId: true } },
+      },
+    }),
+    viewer.clerkId ? getFreeModels() : [],
+  ]);
+  const freeModelIds = new Set(catalog.map((model) => model.id));
+  const turns: TurnData[] = storedTurns.map((turn) => ({
     id: turn.id,
     prompt: turn.prompt,
-    createdAt: turn.createdAt.toISOString(),
-    vote: turn.vote ? { winnerModelId: turn.vote.winnerModelId } : null,
-    responses: turn.responses.map(res => ({
-      id: res.id,
-      modelId: res.modelId,
-      modelNameSnapshot: res.modelNameSnapshot,
-      status: res.status,
-      text: res.text,
-      timeToFirstToken: res.timeToFirstToken,
-      tokensPerSecond: res.tokensPerSecond ? Number(res.tokensPerSecond) : null,
-      totalTokens: res.totalTokens,
-      inputTokens: res.inputTokens,
-      outputTokens: res.outputTokens,
-      costUsd: res.costUsd,
-      isFree: catalog.some((model) => model.id === res.modelId),
-    }))
+    isImported: turn.isImported,
+    vote: turn.vote,
+    responses: turn.responses.map((response) => ({
+      id: response.id,
+      modelId: response.modelId,
+      modelNameSnapshot: response.modelNameSnapshot,
+      status: response.status,
+      text: response.text,
+      timeToFirstToken: response.timeToFirstToken,
+      tokensPerSecond: response.tokensPerSecond,
+      totalTokens: response.totalTokens,
+      inputTokens: response.inputTokens,
+      outputTokens: response.outputTokens,
+      costUsd: response.costUsd,
+      failureCode: response.failureCode ? generationErrorCode(response.failureCode) : undefined,
+      isFree: response.costUsd === 0 || freeModelIds.has(response.modelId),
+    })),
   }));
-
-  const defaultSelection = turns.length > 0 
-    ? turns[turns.length - 1].responses.map(r => r.modelId) 
-    : [];
+  const canManageSharing = viewer.userId !== null && thread.userId === viewer.userId;
 
   return (
-    <div className="flex flex-col min-h-[calc(100vh-4rem)] relative">
-      <div className="flex-1 w-full max-w-4xl mx-auto px-4 py-8">
-        {turns.map((turn, index) => (
-          <TurnView 
-            key={turn.id}
-            turn={turn}
-            historicalTurns={turns.slice(0, index)}
-            isOwner={isOwner}
-            isSignedIn={!!clerkId}
-          />
+    <div className="relative flex min-h-full flex-col">
+      <div className="mx-auto w-full max-w-5xl flex-1 px-4 pt-6 sm:px-6">
+        {(canManageSharing || thread.isPublic) && (
+          <ThreadSharing threadId={thread.id} isPublic={thread.isPublic} isOwner={canManageSharing} />
+        )}
+        {turns.map((turn) => (
+          <TurnView key={turn.id} turn={turn} canGenerate={owner}
+            canRetry={canManageSharing} isSignedIn={!!viewer.clerkId} />
         ))}
       </div>
-      
-      {/* Floating sticky composer at bottom */}
-      <div className="sticky bottom-0 px-4 pt-2 pb-4 sm:px-6 w-full max-w-4xl mx-auto z-10 bg-background/95 backdrop-blur-md">
-        <div className="mx-auto w-full p-2">
-          {clerkId ? (
-            <ArenaComposer catalog={catalog} threadId={thread.id} defaultSelection={defaultSelection} />
-          ) : (
-            // Not logged in: show login prompt
-            <div className="bg-muted text-center py-4 rounded-xl border border-border">
-              <p className="text-muted-foreground text-sm font-medium">Please sign in to vote and chat</p>
-            </div>
-          )}
-        </div>
+      <div className="sticky bottom-0 z-10 mx-auto w-full max-w-5xl bg-background/95 px-4 pb-4 pt-2 backdrop-blur-md sm:px-6">
+        <ArenaComposer
+          catalog={catalog}
+          threadId={thread.id}
+          defaultSelection={turns.at(-1)?.responses.map((response) => response.modelId)}
+          requiresSignIn={!viewer.clerkId}
+          fork={!owner}
+        />
       </div>
     </div>
   );

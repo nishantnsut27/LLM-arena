@@ -23,6 +23,7 @@ export function ModelPicker({
     <Popover open={open} onOpenChange={onOpenChange}>
       <PopoverTrigger asChild>
         <button
+          type="button"
           disabled={selectedModels.length >= 3}
           className="border border-border text-muted-foreground hover:text-foreground hover:bg-muted/30 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed text-xs px-3 py-1.5 rounded-full transition-all-150"
           title={selectedModels.length >= 3 ? "Maximum 3 models selected" : "Add a model"}
@@ -41,6 +42,7 @@ export function ModelPicker({
 
             return (
               <button
+                type="button"
                 key={model.id}
                 disabled={isDisabled}
                 onClick={() => onToggleModel(model)}
