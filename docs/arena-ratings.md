@@ -1,14 +1,8 @@
 # Arena rating methodology
 
-The leaderboard uses chronological Elo ratings as its primary ranking signal.
-
-- Every model starts at 1000 with a K-factor of 32.
-- Only voted battles with at least two completed responses are valid.
-- In a two-model battle, the winner receives a standard Elo win and the loser a loss.
-- In a three-model battle, the winner is compared with each completed loser. The K-factor is divided by the number of losers so larger battles do not create more total rating movement.
-- Failed or streaming responses are excluded. Provider failures never count as model-quality losses.
-- Ties are not currently supported by voting, but the Elo helper accepts fractional scores so a future tie can use a score of 0.5.
-- Models with fewer than 20 valid voted battles are provisional and do not receive a numbered rank.
-- Confidence is low below 20 battles, medium from 20 through 99, and high at 100 or more.
-
-Win rate, wins, losses, battle count, vote participation, latency, throughput, token usage, and estimated cost remain visible alongside the rating. Head-to-head results use the same validated battle set and count only direct outcomes where one of the selected models won.
+- Each model starts at 1000. Two-model battles use a K-factor of 32. In a three-model battle, the winner is compared with each completed loser using the same pre-battle ratings and K-factor of 16 per pair.
+- A battle accepts one vote after all selected responses settle and at least two complete. The recorded vote saves the eligible model IDs. Failed responses and copied turns are excluded from ratings. The migration reconstructs historical participant lists from completed responses available at upgrade time.
+- Global standings include guest votes. Just me uses the voter’s account, including a guest vote once its battle is claimed. Personal performance metrics come from the account’s own original battles.
+- Models earn a numbered rank after 20 valid voted battles. The confidence label reflects sample count. Low is under 20, medium is 20–99, and high is 100 or more.
+- Head-to-head records count direct outcomes where both models were eligible and one of them won. The recent record uses the last 20 such outcomes.
+- Time to first token measures from the first provider attempt to the first text chunk, including any credential failover. Speed divides reported output tokens by the time between the first and last text chunks. Throughput is absent for a single chunk. Metric averages use the count of actual measurements for each field.
