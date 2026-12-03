@@ -1,111 +1,69 @@
 # LLM Arena
-> A modern, open-source platform for head-to-head evaluation of Large Language Models.
 
-**Live Demo**: [LLM Arena](https://llmarena.nishantraj.tech/)
+Send one prompt to as many as three language models. Compare live answers, latency, and token usage, then vote for the best response.
 
-## Overview
-LLM Arena is an interactive application designed to crowdsource human preference for various Large Language Models (LLMs). The subjective nature of AI responses makes traditional benchmarks insufficient for judging model quality. LLM Arena solves this by allowing users to prompt up to three different models simultaneously. Users evaluate the responses side-by-side and vote for the best one. The resulting data powers an honest, community-driven leaderboard.
+[Live Arena](https://llmarena.nishantraj.tech/) · [Rating methodology](docs/arena-ratings.md)
 
-## Key Features
-* **Multi-Model Prompting**: Prompt up to three large language models simultaneously from a single unified interface.
-* **Parallel Streaming Responses**: Responses from multiple models stream into the UI concurrently, allowing users to compare speed and time-to-first-token in real-time.
-* **Global & Personal Leaderboards**: View aggregate model win-rates across the entire platform, or filter the leaderboard to see your own personal model preferences based solely on your voting history.
-* **Dynamic Model Catalog**: Seamless integration with OpenRouter provides a dynamic list of cutting-edge models, complete with real-time context window limitations and pricing data.
-* **Shareable Threads**: Every conversation generates a unique public link, allowing users to share interesting model battles with the community.
-* **Historical Thread Tracking**: Authenticated users can view their past prompts, model responses, and votes in an organized sidebar.
+## One-minute demo
 
-## How It Works
-1. **Prompt Submission**: A user selects up to three models from the catalog, types a prompt into the composer, and hits send.
-2. **Parallel Generation**: The Next.js backend leverages the Vercel AI SDK to open parallel streaming connections to the selected models via OpenRouter.
-3. **Evaluation**: The user reads the streaming text from the models side-by-side.
-4. **Voting**: The user clicks the trophy icon on the response they feel is best.
-5. **Data Capture**: A Next.js Server Action records the vote in the PostgreSQL database. The UI records the win/loss data for the leaderboard.
+1. Open the Arena. Pick two or three models and send a prompt as a guest.
+2. Watch each card stream independently. Once the cards settle, pick a winner from the completed answers.
+3. Open the leaderboard to see the vote reflected in the standings. Signing in saves the guest battle to your account and lets you continue it.
 
-## Technology Stack
+Visit `/sample` for a read-only walkthrough with two completed answers and one interrupted provider. The answers and timings there are simulated.
 
-**Frontend**
-* [Next.js 16.3.0](https://nextjs.org/) (App Router)
-* [React 19](https://react.dev/)
-* [TailwindCSS v4](https://tailwindcss.com/)
-* [Lucide React](https://lucide.dev/) (Icons)
+## Architecture
 
-**Backend**
-* Next.js Server Actions & Route Handlers
+```mermaid
+flowchart LR
+    UI["Next.js Arena"] --> Actions["Server actions"]
+    Actions --> DB[("PostgreSQL")]
+    UI -->|"One stream per selected model"| Chat["Chat route"]
+    Chat -->|"Atomic response claim"| DB
+    Chat --> Limits["Arcjet request checks"]
+    Chat --> Keys["Five ordered OpenRouter key slots"]
+    Keys --> Model["Selected free model"]
+    Chat -->|"Save outcome, then finish stream"| DB
+    DB --> Board["Elo leaderboard and comparison"]
+```
 
-**Database**
-* [PostgreSQL](https://www.postgresql.org/) (Hosted via Prisma Postgres)
-* [Prisma ORM](https://www.prisma.io/) (`@prisma/client`, `@prisma/adapter-pg`)
+- Clerk accounts own saved battles. A server-issued browser cookie tracks one guest prompt. The original tab holds the guest vote permission, so a full refresh requires sign-in for an unused vote. New threads start private and can be shared by their signed-in owner.
+- One atomic claim starts each model response. The server rebuilds that model’s conversation from saved turns and persists the result before the browser receives a successful completion.
+- OpenRouter key slots are tried in order when a key is missing or rejected before answer text streams. Shared rate limits use the provider’s retry window. Configure all five keys in the same OpenRouter account. [OpenRouter limits](https://openrouter.ai/docs/api_reference/limits)
 
-**APIs & Services**
-* **Authentication**: [Clerk](https://clerk.com/)
-* **AI/LLM Routing**: [OpenRouter](https://openrouter.ai/)
-* **Generative UI**: [Vercel AI SDK](https://sdk.vercel.ai/)
-* **Security**: [Arcjet](https://arcjet.com/)
+## Run locally
 
-## Technical Highlights
-* **Zero-API-Route Mutations**: All database updates (creating threads, casting votes) are handled securely via Next.js Server Actions, reducing boilerplate.
-* **Edge-Ready Database Connection**: Uses the `@prisma/adapter-pg` driver adapter, ensuring the database connections perform efficiently in serverless environments.
-* **Granular Security Controls**: Utilizes Arcjet to protect the public thread-sharing routes against automated scraping and volumetric bot attacks via IP-based sliding window rate limits.
-* **Custom Prisma Output**: Configured a custom generation path for the Prisma Client to avoid node_module conflicts and integrated it into the Vercel deployment lifecycle using a `postinstall` script.
+Use Node 24, pnpm 10.18.3, PostgreSQL, and credentials for Clerk, OpenRouter, and Arcjet.
 
-## Installation and Setup
+```sh
+pnpm install --frozen-lockfile
+cp .env.example .env
+```
 
-### Prerequisites
-* Node.js (v18+)
-* pnpm (v10+)
-* A PostgreSQL database
-* Accounts for Clerk, OpenRouter, and Arcjet
+Fill the Clerk values, `ARCJET_KEY`, and `OPENROUTER_API_KEY_1` through `OPENROUTER_API_KEY_5`. Set `DATABASE_URL` to a database created for the project.
 
-### Getting Started
+```sh
+pnpm check:keys
+pnpm exec prisma migrate deploy
+pnpm dev
+```
 
-1. **Clone the repository**
-   ```bash
-   git clone https://github.com/Nishantnsut27/LLM-arena.git
-   cd LLM-arena
-   ```
+Open [localhost:3000](http://localhost:3000). For an existing deployment, follow the [baseline upgrade steps](docs/database-upgrade.md) on a database copy before applying the migration to the hosted database.
 
-2. **Install dependencies**
-   ```bash
-   pnpm install
-   ```
+## Verify and measure
 
-3. **Set up Environment Variables**
-   Copy the example environment file and fill in your actual keys:
-   ```bash
-   cp .env.example .env
-   ```
+```sh
+pnpm lint
+pnpm typecheck
+pnpm test
+pnpm build
+pnpm benchmark
+```
 
-4. **Initialize the Database**
-   Push the Prisma schema to your PostgreSQL database and generate the client:
-   ```bash
-   npx prisma db push
-   npx prisma generate
-   ```
+`pnpm test:db` uses `ARENA_TEST_DATABASE_URL` and expects a disposable PostgreSQL database initialized with `pnpm exec prisma migrate deploy`. `pnpm test:upgrade` uses a separate empty database at `ARENA_UPGRADE_TEST_DATABASE_URL` to verify that baselining preserves historical answers, votes, and public links. CI runs both checks.
 
-5. **Run the Development Server**
-   ```bash
-   pnpm run dev
-   ```
-   Open [http://localhost:3000](http://localhost:3000) with your browser to see the app.
-
-## Usage
-* **Arena**: The main interface at `/`. Sign in, pick your models, and send a prompt. Wait for the streams to finish, then click the trophy icon to vote.
-* **Leaderboard**: Navigate to `/leaderboard` to see the global rankings. Toggle to "Just me" to see your personal stats.
-* **Models**: Navigate to `/models` to browse the catalog of available models pulled directly from OpenRouter.
-
-## Environment Variables
-The following environment variables are required in your `.env` file. **Never commit your actual `.env` file to version control.**
-
-* `DATABASE_URL`: Your PostgreSQL connection string.
-* `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`: Found in the Clerk dashboard; required for frontend auth.
-* `CLERK_SECRET_KEY`: Found in the Clerk dashboard; required for backend auth validation.
-* `OPENROUTER_API_KEY`: Used to authenticate requests to the OpenRouter API for model generation.
-* `ARCJET_KEY`: Used to initialize the Arcjet security client for route protection.
-
-## API / Integration Details
-* **OpenRouter**: Acts as the single unified API for accessing dozens of different LLMs (OpenAI, Anthropic, Google, Meta, etc.) without needing separate API keys for each provider.
-* **Clerk**: Handles all user identity, session management, and sign-in modals. The application relies on Clerk's `userId` to map interactions to the local database.
-* **Arcjet**: Intercepts requests on public routes (like shared threads) and applies Shield and Bot Detection rules, throwing Next.js `forbidden()` boundaries if malicious traffic is detected.
+The benchmark consumes the same three simulated provider streams in serial and in parallel. Across five local runs per mode on Node 24, median time to the last answer was **1,509 ms serial** and **701 ms parallel**. The script uses fixed synthetic delays to measure orchestration independently of live provider latency.
 
 ## License
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
+[MIT](LICENSE)

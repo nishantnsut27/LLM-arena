@@ -1,102 +1,60 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import { ModelResponseCard } from "./model-response-card";
-import { type UIMessage } from "ai";
 import { streamModelAnswer, type ModelMetrics } from "../stream-model-answer";
-
-interface StreamingModelResponseCardProps {
-  turnId: string;
-  modelId: string;
-  modelName: string;
-  initialMessages: UIMessage[];
-  prompt: string;
-  onFinish?: (status: "complete" | "failed") => void;
-  canVote?: boolean;
-  isWinner?: boolean;
-  onVote?: () => void;
-  onRetry?: () => void;
-  isFree?: boolean;
-}
+import { type GenerationErrorCode } from "../arena-errors";
 
 export function StreamingModelResponseCard({
-  turnId,
-  modelId,
+  responseId,
   modelName,
-  initialMessages,
-  prompt,
-  onFinish,
-  canVote,
-  isWinner,
-  onVote,
-  onRetry,
+  start,
   isFree,
-}: StreamingModelResponseCardProps) {
-  const [hasStarted, setHasStarted] = useState(false);
-  const [status, setStatus] = useState<"streaming" | "complete" | "failed">("streaming");
+}: {
+  responseId: string;
+  modelName: string;
+  start: boolean;
+  isFree?: boolean;
+}) {
+  const router = useRouter();
+  const request = useRef<"idle" | "sent" | "failed">("idle");
   const [text, setText] = useState("");
-  const [metrics, setMetrics] = useState<ModelMetrics | null>(null);
+  const [metrics, setMetrics] = useState<ModelMetrics>();
+  const [error, setError] = useState<GenerationErrorCode>();
 
-  const inFlight = useRef(false);
+  const requestAnswer = useCallback((retry = false) => {
+    if (!start || request.current !== (retry ? "failed" : "idle")) return;
+    request.current = "sent";
+    void streamModelAnswer(responseId, setText).then((outcome) => {
+      if (outcome.status === "complete") setMetrics(outcome.metrics);
+      if (outcome.status === "failed") {
+        request.current = "failed";
+        setError(outcome.code);
+      }
+      router.refresh();
+    });
+  }, [start, responseId, router]);
 
   useEffect(() => {
-    if (!hasStarted && !inFlight.current) {
-      setHasStarted(true);
-      inFlight.current = true;
+    requestAnswer();
+  }, [requestAnswer]);
 
-      const messages = [...initialMessages, { role: "user", content: prompt }];
-
-      streamModelAnswer({
-        modelId,
-        turnId,
-        messages,
-        onTextUpdate: (newText) => {
-          setText(newText);
-        },
-        onMetricsUpdate: (liveMetrics) => {
-          setMetrics(liveMetrics);
-        },
-        onDone: (outcome, finalMetrics) => {
-          setStatus(outcome === "COMPLETE" ? "complete" : "failed");
-          if (finalMetrics) {
-            setMetrics(finalMetrics);
-          }
-          inFlight.current = false;
-          onFinish?.(outcome === "COMPLETE" ? "complete" : "failed");
-        }
-      });
-    }
-  }, [hasStarted, modelId, turnId, prompt, initialMessages, onFinish]);
-
-  const isLoading = status === "streaming";
-  
-  // Transform the plain text into an AI SDK v7 UIMessage-like structure
-  // so ModelResponseCard can render it seamlessly.
-  const messagesMock = [{
-    id: `temp-${modelId}`,
-    role: "assistant" as const,
-    parts: [{ type: "text" as const, text }]
-  }];
+  const retryPendingAnswer = () => {
+    setError(undefined);
+    setText("");
+    requestAnswer(true);
+  };
 
   return (
     <ModelResponseCard
-      modelId={modelId}
       modelName={modelName}
-      status={status}
-      messages={messagesMock}
-      error={status === "failed" ? new Error("Failed") : undefined}
-      isLoading={isLoading}
-      canVote={canVote}
-      isWinner={isWinner}
-      onVote={onVote}
-      timeToFirstToken={metrics?.timeToFirstToken}
-      tokensPerSecond={metrics?.tokensPerSecond}
-      totalTokens={metrics?.totalTokens}
-      inputTokens={metrics?.inputTokens}
-      outputTokens={metrics?.outputTokens}
-      estimatedCost={metrics?.estimatedCost}
+      status={error ? "failed" : metrics ? "complete" : "streaming"}
+      text={text}
+      errorCode={error}
+      onRetry={start && error ? retryPendingAnswer : undefined}
       isFree={isFree}
-      onRetry={onRetry}
+      {...metrics}
     />
   );
 }

@@ -1,212 +1,139 @@
 "use server";
 
-import { auth } from "@clerk/nextjs/server";
-import { prisma } from "@/lib/db";
-import type { ModelCatalogItem } from "@/lib/infrastructure/model-catalog";
-import { getFreeModels } from "@/lib/infrastructure/model-catalog";
+import { request as arcjetRequest, slidingWindow } from "@arcjet/next";
 import { revalidatePath } from "next/cache";
+import { z } from "zod";
+import { FOLLOW_UP_SIGN_IN, MAX_PROMPT_LENGTH, type ActionResult } from "@/features/arena/arena-errors";
+import { aj } from "@/lib/arcjet";
+import {
+  addBattleTurn,
+  claimGuestBattle,
+  createBattle,
+  expireStaleResponses,
+  guestTrial,
+  retryBattleResponse,
+} from "@/lib/arena-battles";
+import { arenaUserId, getArenaViewer } from "@/lib/arena-viewer";
+import { prisma } from "@/lib/db";
+import { getFreeModels } from "@/lib/infrastructure/model-catalog";
 
-export async function retryModelResponseAction(turnId: string, modelId: string) {
-  const { userId } = await auth();
-  if (!userId) throw new Error("Unauthorized");
+const guestSubmissionLimit = aj.withRule(slidingWindow({
+  mode: "LIVE",
+  interval: "1h",
+  max: 5,
+}));
 
-  const dbUser = await prisma.user.findUnique({ where: { clerkId: userId } });
-  if (!dbUser) throw new Error("User not found");
+const battleInput = z.object({
+  prompt: z.string().trim().min(1).max(MAX_PROMPT_LENGTH),
+  modelIds: z.array(z.string().min(1).max(240)).min(1).max(3),
+});
 
-  const response = await prisma.modelResponse.findFirst({
-    where: {
-      turnId,
-      modelId,
-      status: "failed",
-      turn: { thread: { userId: dbUser.id } },
-    },
-    select: { id: true, turn: { select: { threadId: true, vote: { select: { id: true } } } } },
-  });
-  if (!response || response.turn.vote) throw new Error("This response cannot be retried");
-
-  const updated = await prisma.modelResponse.updateMany({
-    where: { id: response.id, status: "failed" },
-    data: {
-      status: "streaming",
-      text: null,
-      timeToFirstToken: null,
-      tokensPerSecond: null,
-      inputTokens: null,
-      outputTokens: null,
-      totalTokens: null,
-      costUsd: null,
-    },
-  });
-  if (updated.count !== 1) throw new Error("This response is already being retried");
-  revalidatePath(`/t/${response.turn.threadId}`);
-}
-
-export async function createThreadAction(prompt: string, models: ModelCatalogItem[]) {
-  const { userId } = await auth();
-
-  // Find user in our db if they are signed in
-  let dbUserId = null;
-  if (userId) {
-     let dbUser = await prisma.user.findUnique({ where: { clerkId: userId } });
-     if (!dbUser) {
-        dbUser = await prisma.user.create({ data: { clerkId: userId } });
-     }
-     dbUserId = dbUser.id;
+async function selectModels(prompt: string, modelIds: string[]) {
+  const input = battleInput.safeParse({ prompt, modelIds });
+  if (!input.success || new Set(modelIds).size !== modelIds.length) {
+    return { ok: false, error: "Enter a prompt up to 8,000 characters and select one to three different models." } as const;
   }
-
-  if (!prompt.trim() || !Array.isArray(models)) {
-    throw new Error("A prompt and at least one model are required");
-  }
-
   const catalog = await getFreeModels();
-  const selectedModels = catalog.filter((catalogModel) =>
-    models.some((model) => model.id === catalogModel.id),
-  ).slice(0, 3);
-
-  if (selectedModels.length === 0) {
-    throw new Error("No valid models selected");
-  }
-
-  const thread = await prisma.thread.create({
-    data: {
-      userId: dbUserId,
-      title: prompt.slice(0, 50),
-      turns: {
-        create: {
-          prompt,
-          responses: {
-               create: selectedModels.map(m => ({
-              modelId: m.id,
-              modelNameSnapshot: m.name,
-              status: "streaming",
-            }))
-          }
-        }
-      }
-    },
-    include: {
-      turns: {
-        include: {
-          responses: true
-        }
-      }
-    }
+  const models = input.data.modelIds.flatMap((id) => {
+    const item = catalog.find((model) => model.id === id);
+    return item ? [item] : [];
   });
-
-  return { threadId: thread.id, turnId: thread.turns[0].id };
+  if (models.length !== input.data.modelIds.length) {
+    return { ok: false, error: "One of your models is unavailable. Refresh the catalog and choose again." } as const;
+  }
+  return { ok: true, data: { prompt: input.data.prompt, models } } as const;
 }
 
-export async function createTurnAction(threadId: string, prompt: string, modelIds: string[]) {
-  const { userId } = await auth();
+const battleId = z.string().min(1).max(64);
 
-  let dbUserId = null;
-  if (userId) {
-     const dbUser = await prisma.user.findUnique({ where: { clerkId: userId } });
-     if (dbUser) {
-        dbUserId = dbUser.id;
-     }
+export async function createThreadAction(
+  prompt: string,
+  modelIds: string[],
+): Promise<ActionResult<{ threadId: string; turnId: string; voteToken?: string }>> {
+  const viewer = await getArenaViewer();
+  if (!viewer.clerkId) {
+    if (!viewer.browserHash) return { ok: false, error: "Enable cookies or sign in to start a battle." };
+    const trial = await guestTrial(viewer.browserHash);
+    if (trial) return { ok: false, error: FOLLOW_UP_SIGN_IN, threadId: trial.threadId ?? undefined };
+
+    const decision = await guestSubmissionLimit.protect(await arcjetRequest());
+    if (decision.isDenied()) {
+      return {
+        ok: false,
+        error: decision.reason.isRateLimit()
+          ? "Guest battles are at capacity for this connection. Please try again later."
+          : "This connection could not start a guest battle.",
+      };
+    }
+  }
+  const selection = await selectModels(prompt, modelIds);
+  if (!selection.ok) return selection;
+
+  const owner = viewer.clerkId
+    ? { userId: viewer.userId ?? await arenaUserId(viewer.clerkId) }
+    : viewer.browserHash && { browserHash: viewer.browserHash };
+  if (!owner) return { ok: false, error: "Enable cookies or sign in to start a battle." };
+
+  const result = await createBattle(selection.data.prompt, selection.data.models, owner);
+  if (result.ok && viewer.clerkId) revalidatePath("/", "layout");
+  return result;
+}
+
+export async function createTurnAction(
+  threadId: string,
+  prompt: string,
+  modelIds: string[],
+): Promise<ActionResult<{ threadId: string; turnId: string }>> {
+  const viewer = await getArenaViewer();
+  if (!viewer.clerkId) return { ok: false, error: FOLLOW_UP_SIGN_IN };
+  if (!battleId.safeParse(threadId).success) return { ok: false, error: "This battle is unavailable." };
+
+  const selection = await selectModels(prompt, modelIds);
+  if (!selection.ok) return selection;
+
+  const userId = viewer.userId ?? await arenaUserId(viewer.clerkId);
+  if (viewer.browserHash) await claimGuestBattle(threadId, viewer.browserHash, userId);
+  const owned = await prisma.thread.findFirst({ where: { id: threadId, userId }, select: { id: true } });
+  if (owned) await expireStaleResponses(threadId);
+
+  const result = await addBattleTurn(threadId, selection.data.prompt, selection.data.models, userId);
+  if (result.ok) revalidatePath("/", "layout");
+  return result;
+}
+
+export async function retryModelResponseAction(responseId: string): Promise<ActionResult<{ threadId: string }>> {
+  const viewer = await getArenaViewer();
+  if (!viewer.userId) return { ok: false, error: "Sign in to retry this answer." };
+  if (!battleId.safeParse(responseId).success) return { ok: false, error: "This answer is unavailable." };
+
+  const result = await retryBattleResponse(responseId, viewer.userId);
+  if (result.ok) revalidatePath(`/t/${result.data.threadId}`);
+  return result;
+}
+
+export async function claimGuestThreadAction(threadId: string): Promise<ActionResult<null>> {
+  const viewer = await getArenaViewer();
+  if (!viewer.clerkId || !viewer.browserHash || !battleId.safeParse(threadId).success) {
+    return { ok: false, error: "This guest battle could not be saved to your account." };
+  }
+  const userId = viewer.userId ?? await arenaUserId(viewer.clerkId);
+  const claimed = await claimGuestBattle(threadId, viewer.browserHash, userId);
+  if (!claimed) return { ok: false, error: "This guest battle could not be saved to your account." };
+  revalidatePath("/", "layout");
+  return { ok: true, data: null };
+}
+
+export async function setThreadSharingAction(threadId: string, isPublic: boolean): Promise<ActionResult<null>> {
+  const viewer = await getArenaViewer();
+  if (!viewer.userId || !battleId.safeParse(threadId).success || typeof isPublic !== "boolean") {
+    return { ok: false, error: "Only the signed-in owner can change sharing." };
   }
 
-  const thread = await prisma.thread.findUnique({ where: { id: threadId } });
-  if (!thread) {
-    throw new Error("Thread not found");
-  }
-
-  if (!dbUserId) {
-    throw new Error("Unauthorized");
-  }
-
-  if (!prompt.trim() || !Array.isArray(modelIds)) {
-    throw new Error("A prompt and at least one model are required");
-  }
-
-  // We will either use the existing thread or create a new one (forking)
-  let targetThreadId = threadId;
-  let didFork = false;
-
-  if (thread.userId && thread.userId !== dbUserId) {
-    // Fork the thread
-    didFork = true;
-    
-    // Fetch all existing turns and their responses to copy
-    const fullThread = await prisma.thread.findUnique({
-      where: { id: threadId },
-      include: {
-        turns: {
-          include: {
-            responses: true
-          }
-        }
-      }
-    });
-
-    if (!fullThread) throw new Error("Thread disappeared");
-
-    const newThread = await prisma.thread.create({
-      data: {
-        userId: dbUserId,
-        title: thread.title,
-        turns: {
-          create: fullThread.turns.map(t => ({
-            prompt: t.prompt,
-            createdAt: t.createdAt,
-            responses: {
-              create: t.responses.map(r => ({
-                modelId: r.modelId,
-                modelNameSnapshot: r.modelNameSnapshot,
-                status: r.status === "streaming" ? "failed" : r.status,
-                text: r.text,
-                timeToFirstToken: r.timeToFirstToken,
-                tokensPerSecond: r.tokensPerSecond,
-                inputTokens: r.inputTokens,
-                outputTokens: r.outputTokens,
-                totalTokens: r.totalTokens,
-                costUsd: r.costUsd,
-                createdAt: r.createdAt
-              }))
-            }
-          }))
-        }
-      }
-    });
-    
-    targetThreadId = newThread.id;
-  }
-
-  const models = await getFreeModels();
-  const selectedModels = models.filter(m => modelIds.includes(m.id));
-
-  if (selectedModels.length === 0) {
-    throw new Error("No valid models selected");
-  }
-
-  const turn = await prisma.turn.create({
-    data: {
-      threadId: targetThreadId,
-      prompt,
-      responses: {
-        create: selectedModels.map((m) => ({
-          modelId: m.id,
-          modelNameSnapshot: m.name,
-          status: "streaming"
-        }))
-      }
-    },
-    include: { responses: true }
+  const result = await prisma.thread.updateMany({
+    where: { id: threadId, userId: viewer.userId },
+    data: { isPublic },
   });
-
-  // Bump the thread's updatedAt timestamp for recency grouping
-  await prisma.thread.update({
-    where: { id: targetThreadId },
-    data: { updatedAt: new Date() }
-  });
-
-  revalidatePath(`/t/${targetThreadId}`);
-  if (didFork) {
-    revalidatePath(`/t/${threadId}`);
-  }
-  // revalidate layout to update the sidebar
-  revalidatePath(`/`, "layout");
-
-  return { turnId: turn.id, threadId: targetThreadId, didFork };
+  if (result.count !== 1) return { ok: false, error: "Only the signed-in owner can change sharing." };
+  revalidatePath(`/t/${threadId}`);
+  return { ok: true, data: null };
 }

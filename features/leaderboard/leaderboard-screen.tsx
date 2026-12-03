@@ -15,8 +15,7 @@ export function LeaderboardScreen({ rows, view, isSignedIn }: LeaderboardScreenP
     <div className="w-full max-w-4xl mx-auto px-4 py-8">
       <h1 className="font-serif text-4xl font-bold mb-4">Leaderboard</h1>
       <p className="text-muted-foreground mb-8 text-lg max-w-2xl">
-        Every model&apos;s real record, from actual head-to-head votes. No benchmark, no
-        vendor claim, just what people picked when they saw the answers side by side.
+        Elo ratings reflect votes on side-by-side answers. Models earn a numbered rank after 20 voted battles.
       </p>
 
       {/* Segmented Control */}
@@ -65,7 +64,6 @@ export function LeaderboardScreen({ rows, view, isSignedIn }: LeaderboardScreenP
                   <th className="px-6 py-4 font-semibold text-right">Rating</th>
                   <th className="px-6 py-4 font-semibold text-right">Win Rate</th>
                   <th className="px-6 py-4 font-semibold text-right">Battles</th>
-                  <th className="px-6 py-4 font-semibold text-right">Votes</th>
                   <th className="px-6 py-4 font-semibold text-right">To First Token</th>
                   <th className="px-6 py-4 font-semibold text-right">Speed</th>
                 </tr>
@@ -73,7 +71,7 @@ export function LeaderboardScreen({ rows, view, isSignedIn }: LeaderboardScreenP
               <tbody className="divide-y divide-border">
                 {rows.length === 0 ? (
                   <tr>
-                     <td colSpan={8} className="px-6 py-12 text-center text-muted-foreground">
+                     <td colSpan={7} className="px-6 py-12 text-center text-muted-foreground">
                       No completed battles found yet.
                     </td>
                   </tr>
@@ -118,7 +116,6 @@ export function LeaderboardScreen({ rows, view, isSignedIn }: LeaderboardScreenP
                         </div>
                       </td>
                       <td className="px-6 py-4 text-right font-medium">{row.battles.toLocaleString()}</td>
-                      <td className="px-6 py-4 text-right font-medium">{row.votes.toLocaleString()}</td>
                        <td className="px-6 py-4 text-right font-medium">
                          {row.avgTimeToFirstToken != null ? `${row.avgTimeToFirstToken} ms` : "-"}
                        </td>
@@ -135,9 +132,8 @@ export function LeaderboardScreen({ rows, view, isSignedIn }: LeaderboardScreenP
       )}
 
       <p className="text-sm text-muted-foreground mt-6 leading-relaxed">
-        Speed is wall clock, request to finish, so a model that buffers its whole answer and a model
-        that streams token by token can sit in the same column honestly. Time to first token is measured
-        separately and shown beside it.
+        Time to first token starts at the first provider attempt. Speed uses reported output tokens
+        and the time between the first and last text chunks.
       </p>
     </div>
   );

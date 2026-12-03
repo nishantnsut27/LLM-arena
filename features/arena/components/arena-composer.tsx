@@ -1,154 +1,158 @@
 "use client";
 
-import { useMemo, useState, useRef } from "react";
+import { useState, type FormEvent, type KeyboardEvent } from "react";
+import { SignInButton } from "@clerk/nextjs";
 import { ArrowUp, X } from "lucide-react";
-import type { ModelCatalogItem } from "@/lib/infrastructure/model-catalog";
-import { getDefaultTrio } from "@/lib/infrastructure/model-catalog";
-import { ModelPicker } from "./model-picker";
-import { createThreadAction, createTurnAction } from "@/lib/actions/thread";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useAuth, SignInButton } from "@clerk/nextjs";
+import { createThreadAction, createTurnAction } from "@/lib/actions/thread";
+import { getDefaultTrio, type ModelCatalogItem } from "@/lib/infrastructure/model-catalog";
+import { FOLLOW_UP_SIGN_IN, MAX_PROMPT_LENGTH, type ActionResult } from "../arena-errors";
+import { useGuestVote } from "./guest-session";
+import { ModelPicker } from "./model-picker";
 
-interface ArenaComposerProps {
+export function ArenaComposer({
+  catalog,
+  threadId,
+  defaultSelection = [],
+  requiresSignIn = false,
+  resumeThreadId,
+  fork = false,
+}: {
   catalog: ModelCatalogItem[];
   threadId?: string;
   defaultSelection?: string[];
-}
-
-export function ArenaComposer({ catalog, threadId, defaultSelection }: ArenaComposerProps) {
-  const { isSignedIn } = useAuth();
-  // The defaults are derived during render (no effect/setState) so the
-  // react-hooks/set-state-in-effect rule stays satisfied. Once the user
-  // interacts, their explicit choice wins over subsequently derived defaults.
-  const [userSelection, setUserSelection] = useState<ModelCatalogItem[] | null>(null);
+  requiresSignIn?: boolean;
+  resumeThreadId?: string;
+  fork?: boolean;
+}) {
+  const { rememberVote } = useGuestVote();
+  const router = useRouter();
+  const [selection, setSelection] = useState<string[]>();
   const [open, setOpen] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const router = useRouter();
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [error, setError] = useState("");
+  const [existingThread, setExistingThread] = useState<string>();
 
-  const defaultModels = useMemo(() => {
-    if (catalog.length === 0) return [];
-    if (defaultSelection && defaultSelection.length > 0) {
-      const initialModels = catalog.filter((m) => defaultSelection.includes(m.id));
-      return initialModels.length > 0 ? initialModels : getDefaultTrio(catalog);
+  const savedModels = defaultSelection.flatMap((id) => {
+    const model = catalog.find((item) => item.id === id);
+    return model ? [model] : [];
+  });
+  const defaults = savedModels.length ? savedModels : getDefaultTrio(catalog);
+  const selectedModels = selection
+    ? catalog.filter((model) => selection.includes(model.id))
+    : defaults;
+  const disabled = !prompt.trim() || !selectedModels.length || isSubmitting;
+
+  function toggleModel(model: ModelCatalogItem) {
+    const ids = selectedModels.map((item) => item.id);
+    if (ids.includes(model.id)) {
+      if (ids.length > 1) setSelection(ids.filter((id) => id !== model.id));
+    } else if (ids.length < 3) {
+      setSelection([...ids, model.id]);
     }
-    if (!threadId) return getDefaultTrio(catalog);
-    return [];
-  }, [catalog, threadId, defaultSelection]);
+  }
 
-  const selectedModels = userSelection ?? defaultModels;
-
-  const toggleModel = (model: ModelCatalogItem) => {
-    const prev = selectedModels;
-    const isSelected = prev.some((m) => m.id === model.id);
-    if (isSelected) {
-      if (prev.length <= 1) return; // Floor of 1
-      setUserSelection(prev.filter((m) => m.id !== model.id));
-      return;
-    }
-    if (prev.length >= 3) return; // Cap of 3
-    setUserSelection([...prev, model]);
-  };
-
-  const removeModel = (id: string) => {
-    if (selectedModels.length <= 1) return;
-    setUserSelection(selectedModels.filter((m) => m.id !== id));
-  };
-
-  const handleSubmit = async () => {
-    if (!isSignedIn) {
-       // Fallback in case button isn't disabled (shouldn't happen)
-       return;
-    }
-    if (!prompt.trim() || isSubmitting) return;
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (disabled) return;
     setIsSubmitting(true);
+    setError("");
+    const modelIds = selectedModels.map((model) => model.id);
     try {
-      const selectedModelIds = selectedModels.map((m) => m.id);
-      if (threadId) {
-        const result = await createTurnAction(threadId, prompt, selectedModelIds);
-        setPrompt(""); // Clear input on success
-        if (result.didFork) {
-          router.push(`/t/${result.threadId}`);
-        }
-      } else {
-        const { threadId: newThreadId } = await createThreadAction(prompt, selectedModels);
-        router.push(`/t/${newThreadId}`);
+      const result: ActionResult<{ threadId: string; turnId: string; voteToken?: string }> = await (threadId
+        ? createTurnAction(threadId, prompt, modelIds)
+        : createThreadAction(prompt, modelIds));
+      if (!result.ok) {
+        setError(result.error);
+        setExistingThread(result.threadId);
+        return;
       }
-    } catch (e) {
-      console.error(e);
+
+      if (result.data.voteToken) {
+        rememberVote({ turnId: result.data.turnId, token: result.data.voteToken });
+      }
+      setPrompt("");
+      if (result.data.threadId === threadId) router.refresh();
+      else router.push(`/t/${result.data.threadId}`);
+    } catch {
+      setError("The battle could not start. Your prompt is still here. Please try again.");
     } finally {
       setIsSubmitting(false);
     }
-  };
+  }
 
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      handleSubmit();
+  function enterToSend(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      if (!disabled) event.currentTarget.form?.requestSubmit();
     }
-  };
+  }
+
+  if (requiresSignIn || error === FOLLOW_UP_SIGN_IN) {
+    const previousThread = existingThread ?? resumeThreadId;
+    return (
+      <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-2 rounded-2xl border border-border bg-card px-4 py-4 text-sm">
+        <SignInButton mode="modal">
+          <button type="button" className="rounded-lg bg-primary px-4 py-2 font-medium text-primary-foreground">
+            {FOLLOW_UP_SIGN_IN}
+          </button>
+        </SignInButton>
+        {previousThread && (
+          <Link href={`/t/${previousThread}`} className="text-primary underline underline-offset-4">
+            Open your guest battle
+          </Link>
+        )}
+      </div>
+    );
+  }
+
+  if (!catalog.length) {
+    return (
+      <p role="status" className="rounded-2xl border border-border bg-card p-4 text-sm text-muted-foreground">
+        The free model catalog is unavailable. Refresh to try again.
+      </p>
+    );
+  }
 
   return (
-    <div className="border border-border bg-card rounded-2xl overflow-hidden shadow-sm focus-within:ring-1 focus-within:ring-primary/50 transition-shadow relative">
+    <form onSubmit={submit} className="rounded-2xl overflow-hidden border border-border bg-card shadow-sm focus-within:ring-1 focus-within:ring-primary/50">
+      <label htmlFor="arena-prompt" className="sr-only">Prompt</label>
       <textarea
-        ref={textareaRef}
+        id="arena-prompt"
         value={prompt}
-        onChange={(e) => setPrompt(e.target.value)}
-        onKeyDown={handleKeyDown}
-        disabled={isSubmitting || (isSignedIn === false)}
-        className="w-full bg-transparent p-4 outline-none resize-none text-foreground placeholder:text-muted-foreground disabled:opacity-50 min-h-[56px] max-h-40 overflow-y-auto"
-        rows={1}
-        placeholder={isSignedIn === false ? "Sign in to ask a question." : "Ask anything. Enter to send, shift + enter for a new line."}
+        onChange={(event) => setPrompt(event.target.value)}
+        onKeyDown={enterToSend}
+        disabled={isSubmitting}
+        maxLength={MAX_PROMPT_LENGTH}
+        rows={2}
+        placeholder={fork ? "Continue in a new copy…" : "Ask a question…"}
+        className="w-full resize-y min-h-14 max-h-40 px-4 py-3 placeholder:text-muted-foreground outline-none text-sm"
       />
-      
-      {isSignedIn === false && (
-        <div className="absolute inset-0 bg-background/50 backdrop-blur-[1px] flex flex-col items-center justify-center z-10">
-          <SignInButton mode="modal">
-            <button className="bg-primary text-primary-foreground font-medium px-6 py-2 rounded-lg hover:opacity-90 transition-opacity shadow-sm">
-              Sign in to chat
-            </button>
-          </SignInButton>
-        </div>
-      )}
-
-      <div className="px-4 py-3 border-t border-border/50 flex items-center justify-between relative z-0">
-        <div className="flex flex-wrap items-center gap-2">
+      <div className="px-3 sm:px-4 py-2.5 border-t border-border/50 flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
           {selectedModels.map((model) => (
-            <div
-              key={model.id}
-              className="flex items-center gap-1.5 bg-background border border-border px-3 py-1.5 rounded-full text-xs font-medium"
-            >
-              <span className="truncate max-w-[120px]">{model.name}</span>
+            <div key={model.id} className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border border-border bg-background px-2.5 py-1 text-xs">
+              <span className="truncate max-w-[120px]" title={model.name}>{model.name}</span>
               {selectedModels.length > 1 && (
-                <button
-                  onClick={() => removeModel(model.id)}
-                  disabled={isSubmitting}
-                  className="text-muted-foreground hover:text-foreground hover:bg-muted/50 rounded-full p-0.5 transition-colors cursor-pointer disabled:opacity-50"
-                >
-                  <X size={14} />
+                <button type="button" aria-label={`Remove ${model.name}`} onClick={() => toggleModel(model)}
+                  disabled={isSubmitting} className="rounded-full p-1 text-muted-foreground hover:bg-muted">
+                  <X size={13} aria-hidden="true" />
                 </button>
               )}
             </div>
           ))}
-
-          <ModelPicker
-            catalog={catalog}
-            selectedModels={selectedModels}
-            onToggleModel={toggleModel}
-            open={open}
-            onOpenChange={setOpen}
-          />
+          <ModelPicker catalog={catalog} selectedModels={selectedModels} onToggleModel={toggleModel}
+            open={open} onOpenChange={setOpen} />
         </div>
-
-        <button 
-          onClick={handleSubmit}
-          disabled={!prompt.trim() || isSubmitting || !isSignedIn}
-          className="w-8 h-8 rounded-lg bg-primary text-primary-foreground flex items-center justify-center flex-shrink-0 hover:opacity-90 transition-all-150 ml-2 disabled:opacity-50 disabled:cursor-not-allowed"
-        >
-          <ArrowUp size={18} strokeWidth={2.5} />
+        <button type="submit" aria-label="Send prompt" disabled={disabled}
+          className="size-9 rounded-lg bg-primary text-primary-foreground flex items-center justify-center shrink-0 disabled:opacity-50">
+          <ArrowUp size={18} strokeWidth={2.5} aria-hidden="true" />
         </button>
       </div>
-    </div>
+      {isSubmitting && <p role="status" className="px-4 pb-3 text-sm text-muted-foreground">Starting battle…</p>}
+      {error && <p role="alert" className="px-4 pb-3 text-sm text-destructive">{error}</p>}
+    </form>
   );
 }

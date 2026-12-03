@@ -1,6 +1,5 @@
-import { parseJsonEventStream, readUIMessageStream, uiMessageChunkSchema, type UIMessage } from "ai";
-
-export type StreamOutcome = "COMPLETE" | "FAILED";
+import { parseJsonEventStream, uiMessageChunkSchema } from "ai";
+import { generationErrorCode, type GenerationErrorCode } from "./arena-errors";
 
 export type ModelMetrics = {
   inputTokens?: number | null;
@@ -11,94 +10,51 @@ export type ModelMetrics = {
   estimatedCost?: number | null;
 };
 
-const extractText = (message: UIMessage): string => {
-  if (!message.parts) {
-    const content = (message as UIMessage & { content?: unknown }).content;
-    return typeof content === "string" ? content : "";
-  }
-  return message.parts.reduce(
-    (text, part) => (part.type === "text" ? text + part.text : text),
-    "",
-  );
-};
+type StreamOutcome =
+  | { status: "complete"; metrics: ModelMetrics }
+  | { status: "already_started" }
+  | { status: "failed"; code: GenerationErrorCode };
 
-export const streamModelAnswer = async (params: {
-  readonly modelId: string;
-  readonly turnId: string;
-  readonly messages: unknown[];
-  readonly onTextUpdate: (text: string) => void;
-  readonly onMetricsUpdate?: (metrics: ModelMetrics) => void;
-  readonly onDone: (status: StreamOutcome, metrics: ModelMetrics | null) => void;
-}): Promise<void> => {
+export async function streamModelAnswer(
+  responseId: string,
+  onTextUpdate: (text: string) => void,
+  signal?: AbortSignal,
+): Promise<StreamOutcome> {
   try {
-    const startTime = Date.now();
     const response = await fetch("/api/chat", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        modelId: params.modelId,
-        turnId: params.turnId,
-        messages: params.messages,
-      }),
+      body: JSON.stringify({ responseId }),
+      signal,
     });
-
+    if (response.status === 409) return { status: "already_started" };
     if (!response.ok || !response.body) {
-      params.onDone("FAILED", null);
-      return;
+      const error = await response.json().catch(() => null);
+      return { status: "failed", code: generationErrorCode(error?.code) };
     }
 
-    const chunkStream = parseJsonEventStream({
-      stream: response.body,
-      schema: uiMessageChunkSchema,
-    }).pipeThrough(
-      new TransformStream({
-        transform(result, controller) {
-          if (result.success) controller.enqueue(result.value);
-        },
-      }),
-    );
-
-    let failed = false;
-    let metrics: ModelMetrics | null = null;
-    let ttft: number | null = null;
-
-    const messageStream = readUIMessageStream<UIMessage>({
-      stream: chunkStream,
-      onError: () => {
-        failed = true;
-      },
-    });
-
-    for await (const message of messageStream) {
-      const text = extractText(message);
-      
-      if (text.length > 0 && ttft === null) {
-        ttft = Date.now() - startTime;
+    let text = "";
+    const chunks = parseJsonEventStream({ stream: response.body, schema: uiMessageChunkSchema });
+    const reader = chunks.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done || !value.success) return { status: "failed", code: "interrupted" };
+        const chunk = value.value;
+        if (chunk.type === "text-delta") {
+          text += chunk.delta;
+          onTextUpdate(text);
+        }
+        if (chunk.type === "error") return { status: "failed", code: generationErrorCode(chunk.errorText) };
+        if (chunk.type === "finish") {
+          const metadata = chunk.messageMetadata as (ModelMetrics & { saved?: boolean }) | undefined;
+          if (metadata?.saved) return { status: "complete", metrics: metadata };
+        }
       }
-      
-      const secondsElapsed = (Date.now() - startTime) / 1000;
-      const approxTokens = Math.max(1, Math.floor(text.length / 4));
-      const tps = secondsElapsed > 0.5 ? approxTokens / secondsElapsed : null;
-
-      params.onTextUpdate(text);
-
-      if (message.metadata) {
-        metrics = message.metadata as ModelMetrics;
-        if (params.onMetricsUpdate) params.onMetricsUpdate(metrics);
-      } else if (params.onMetricsUpdate && ttft !== null) {
-        params.onMetricsUpdate({
-          timeToFirstToken: ttft,
-          tokensPerSecond: tps ? parseFloat(tps.toFixed(1)) : null,
-          inputTokens: null,
-          outputTokens: null,
-          totalTokens: approxTokens
-        });
-      }
+    } finally {
+      await reader.cancel().catch(() => {});
     }
-
-    params.onDone(failed ? "FAILED" : "COMPLETE", metrics);
-  } catch (error) {
-    console.error(`[arena] lost the stream for ${params.modelId}`, error);
-    params.onDone("FAILED", null);
+  } catch {
+    return { status: "failed", code: "interrupted" };
   }
-};
+}

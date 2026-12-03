@@ -1,10 +1,12 @@
-import "server-only";
-
 import { prisma } from "@/lib/db";
+import {
+  ARENA_INITIAL_RATING,
+  ARENA_RANKED_BATTLE_MINIMUM,
+  calculateBattleChanges,
+  mergeMetricAverage,
+} from "./arena-math";
 
-export const ARENA_INITIAL_RATING = 1000;
-export const ARENA_K_FACTOR = 32;
-export const ARENA_RANKED_BATTLE_MINIMUM = 20;
+export { ARENA_INITIAL_RATING, ARENA_K_FACTOR, ARENA_RANKED_BATTLE_MINIMUM, calculateEloChange } from "./arena-math";
 
 export type Confidence = "Low" | "Medium" | "High";
 
@@ -76,16 +78,6 @@ function emptyModelStats(modelId: string, modelName: string, isFree = false): Ar
   };
 }
 
-export function calculateEloChange(
-  ratingA: number,
-  ratingB: number,
-  scoreA: number,
-  kFactor = ARENA_K_FACTOR,
-): number {
-  const expectedA = 1 / (1 + 10 ** ((ratingB - ratingA) / 400));
-  return kFactor * (scoreA - expectedA);
-}
-
 function roundNullable(value: number | null | undefined, digits = 0): number | null {
   if (value == null || !Number.isFinite(value)) return null;
   const scale = 10 ** digits;
@@ -93,29 +85,32 @@ function roundNullable(value: number | null | undefined, digits = 0): number | n
 }
 
 async function buildArenaStats(scopeUserId: string | null) {
-  const threadScope = scopeUserId ? { turn: { thread: { userId: scopeUserId } } } : {};
+  const performanceScope = { isImported: false, thread: scopeUserId ? { userId: scopeUserId } : undefined };
+  const metrics = {
+    timeToFirstToken: true,
+    tokensPerSecond: true,
+    inputTokens: true,
+    outputTokens: true,
+    totalTokens: true,
+    costUsd: true,
+  } as const;
 
   const [performanceRows, votes] = await Promise.all([
     prisma.modelResponse.groupBy({
       by: ["modelId", "modelNameSnapshot"],
-      where: { status: "complete", ...threadScope },
-      _count: { _all: true },
-      _avg: {
-        timeToFirstToken: true,
-        tokensPerSecond: true,
-        inputTokens: true,
-        outputTokens: true,
-        totalTokens: true,
-        costUsd: true,
-      },
+      where: { status: "complete", turn: performanceScope },
+      _count: { _all: true, ...metrics },
+      _avg: metrics,
+      orderBy: [{ _max: { createdAt: "asc" } }, { modelNameSnapshot: "asc" }],
     }),
     prisma.vote.findMany({
-      where: scopeUserId ? { turn: { thread: { userId: scopeUserId } } } : undefined,
+      where: { userId: scopeUserId ?? undefined, turn: { isImported: false } },
       orderBy: [{ createdAt: "asc" }, { id: "asc" }],
       select: {
         id: true,
         createdAt: true,
         winnerModelId: true,
+        participantModelIds: true,
         turn: {
           select: {
             responses: {
@@ -154,27 +149,26 @@ async function buildArenaStats(scopeUserId: string | null) {
     return created;
   };
 
-  const aggregateWeights = new Map<string, number>();
+  const metricCounts = new Map<string, Map<keyof typeof metrics, number>>();
   for (const row of performanceRows) {
     const target = ensureStats(row.modelId, row.modelNameSnapshot);
-    const previousWeight = aggregateWeights.get(row.modelId) ?? 0;
-    const rowWeight = row._count._all;
-    const totalWeight = previousWeight + rowWeight;
-    const mergeAverage = (current: number | null, incoming: number | null) => {
-      if (incoming == null) return current;
-      if (current == null || previousWeight === 0) return incoming;
-      return (current * previousWeight + incoming * rowWeight) / totalWeight;
+    const counts = metricCounts.get(row.modelId) ?? new Map();
+    const mergeAverage = (current: number | null, metric: keyof typeof metrics) => {
+      const previousCount = counts.get(metric) ?? 0;
+      const incomingCount = row._count[metric];
+      counts.set(metric, previousCount + incomingCount);
+      return mergeMetricAverage(current, previousCount, row._avg[metric], incomingCount);
     };
 
     target.modelName = row.modelNameSnapshot;
-    target.completedResponses += rowWeight;
-    target.avgTimeToFirstToken = mergeAverage(target.avgTimeToFirstToken, row._avg.timeToFirstToken);
-    target.avgTokensPerSecond = mergeAverage(target.avgTokensPerSecond, row._avg.tokensPerSecond);
-    target.avgInputTokens = mergeAverage(target.avgInputTokens, row._avg.inputTokens);
-    target.avgOutputTokens = mergeAverage(target.avgOutputTokens, row._avg.outputTokens);
-    target.avgTotalTokens = mergeAverage(target.avgTotalTokens, row._avg.totalTokens);
-    target.avgCostUsd = mergeAverage(target.avgCostUsd, row._avg.costUsd);
-    aggregateWeights.set(row.modelId, totalWeight);
+    target.completedResponses += row._count._all;
+    target.avgTimeToFirstToken = mergeAverage(target.avgTimeToFirstToken, "timeToFirstToken");
+    target.avgTokensPerSecond = mergeAverage(target.avgTokensPerSecond, "tokensPerSecond");
+    target.avgInputTokens = mergeAverage(target.avgInputTokens, "inputTokens");
+    target.avgOutputTokens = mergeAverage(target.avgOutputTokens, "outputTokens");
+    target.avgTotalTokens = mergeAverage(target.avgTotalTokens, "totalTokens");
+    target.avgCostUsd = mergeAverage(target.avgCostUsd, "costUsd");
+    metricCounts.set(row.modelId, counts);
   }
 
   const validVotes: Array<{
@@ -185,41 +179,28 @@ async function buildArenaStats(scopeUserId: string | null) {
   }> = [];
 
   for (const vote of votes) {
-    const participants = Array.from(
-      new Map(vote.turn.responses.map((response) => [response.modelId, response])).values(),
-    );
+    const savedParticipants = new Set(vote.participantModelIds);
+    const participants = vote.turn.responses.filter((response) => savedParticipants.has(response.modelId));
     const winner = participants.find((response) => response.modelId === vote.winnerModelId);
     if (!winner || participants.length < 2) continue;
 
     const winnerStats = ensureStats(winner.modelId, winner.modelNameSnapshot);
-    const losers = participants.filter((response) => response.modelId !== winner.modelId);
-    const pairKFactor = ARENA_K_FACTOR / losers.length;
+    const losers = participants.filter((response) => response.modelId !== winner.modelId)
+      .map((response) => ensureStats(response.modelId, response.modelNameSnapshot));
+    const changes = calculateBattleChanges(winnerStats.rating, losers.map((loser) => loser.rating));
 
     winnerStats.wins += 1;
     winnerStats.battles += 1;
     winnerStats.votes += 1;
 
-    for (const loser of losers) {
-      const loserStats = ensureStats(loser.modelId, loser.modelNameSnapshot);
+    losers.forEach((loserStats, index) => {
       loserStats.losses += 1;
       loserStats.battles += 1;
       loserStats.votes += 1;
 
-      const winnerChange = calculateEloChange(
-        winnerStats.rating,
-        loserStats.rating,
-        1,
-        pairKFactor,
-      );
-      const loserChange = calculateEloChange(
-        loserStats.rating,
-        winnerStats.rating,
-        0,
-        pairKFactor,
-      );
-      winnerStats.rating += winnerChange;
-      loserStats.rating += loserChange;
-    }
+      winnerStats.rating += changes[index];
+      loserStats.rating -= changes[index];
+    });
 
     validVotes.push({
       id: vote.id,

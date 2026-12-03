@@ -1,121 +1,103 @@
-import { ThemeToggle } from "@/components/theme-toggle";
 import { SignInButton, UserButton } from "@clerk/nextjs";
-import { auth } from "@clerk/nextjs/server";
 import Link from "next/link";
 import type { ReactNode } from "react";
-import { Trophy, Layers, Menu, Columns2 } from "lucide-react";
-import { prisma } from "@/lib/db";
+import { Columns2, Layers, Menu, Trophy } from "lucide-react";
+import { NavItem } from "@/components/nav-item";
+import { ThemeToggle } from "@/components/theme-toggle";
+import { TopBar } from "@/components/top-bar";
+import { ClaimGuestBattle, GuestVoteProvider } from "@/features/arena/components/guest-session";
 import { listThreadHistory } from "@/features/shell/thread-history";
 import type { ThreadGroup } from "@/features/shell/thread-groups";
-import { TopBar } from "@/components/top-bar";
-import { NavItem } from "@/components/nav-item";
+import { guestTrial } from "@/lib/arena-battles";
+import { getArenaViewer } from "@/lib/arena-viewer";
 
-export default async function ShellLayout({ children }: { children: ReactNode }) {
-  const { userId } = await auth();
-  
-  let threadGroups: readonly ThreadGroup[] = [];
-  if (userId) {
-    const dbUser = await prisma.user.findUnique({ where: { clerkId: userId } });
-    if (dbUser) {
-      threadGroups = await listThreadHistory(dbUser.id);
-    }
-  }
-
+function ArenaNavigation() {
   return (
-    <div className="flex h-screen bg-muted/20 overflow-hidden">
-      {/* Custom Sidebar */}
-      <aside className="w-[260px] border-r border-border bg-background flex flex-col hidden md:flex h-full">
-        <div className="p-4 py-6 shrink-0">
-          <Link href="/" className="font-serif text-2xl tracking-tight px-2">
-            LLM Arena
-          </Link>
+    <nav aria-label="Main navigation" className="space-y-0.5">
+      <NavItem href="/" icon={<Menu size={18} />} label="Arena" />
+      <NavItem href="/leaderboard" icon={<Trophy size={18} />} label="Leaderboard" />
+      <NavItem href="/models" icon={<Layers size={18} />} label="Models" />
+      <NavItem href="/compare" icon={<Columns2 size={18} />} label="Compare" />
+    </nav>
+  );
+}
+
+function ThreadHistory({ groups, signedIn }: { groups: readonly ThreadGroup[]; signedIn: boolean }) {
+  return (
+    <section aria-label="Your threads">
+      <h2 className="mb-3 px-2 text-xs font-bold uppercase tracking-widest text-muted-foreground">Your Threads</h2>
+      {groups.length ? groups.map((group) => (
+        <div key={group.label} className="mb-4">
+          <h3 className="mb-2 px-2 text-[10px] font-bold uppercase tracking-widest text-muted-foreground">{group.label}</h3>
+          {group.threads.map((thread) => (
+            <Link key={thread.id} href={`/t/${thread.id}`}
+              className="block truncate rounded-md px-2 py-1.5 text-sm text-muted-foreground hover:bg-secondary/50 hover:text-foreground">
+              {thread.title}
+            </Link>
+          ))}
         </div>
+      )) : (
+        <p className="px-2 text-sm leading-relaxed text-muted-foreground">
+          {signedIn ? "Your battles will appear here." : "Sign in to save and continue your battles."}
+        </p>
+      )}
+    </section>
+  );
+}
 
-        {/* Main Nav (Fixed) */}
-        <nav className="px-4 py-2 space-y-0.5 shrink-0">
-          <NavItem href="/" icon={<Menu size={18} />} label="Arena" />
-          <NavItem href="/leaderboard" icon={<Trophy size={18} />} label="Leaderboard" />
-          <NavItem href="/models" icon={<Layers size={18} />} label="Models" />
-          <NavItem href="/compare" icon={<Columns2 size={18} />} label="Compare" />
-        </nav>
-
-        {/* Thread List (Scrollable) */}
-        <div className="pt-6 px-4 flex-1 overflow-y-auto min-h-0 flex flex-col [&::-webkit-scrollbar]:hidden [-ms-overflow-style:none] [scrollbar-width:none]">
-          <h4 className="text-xs font-bold text-muted-foreground uppercase tracking-widest px-2 mb-3 shrink-0">Your Threads</h4>
-          
-          {userId ? (
-            <div className="space-y-4">
-              {threadGroups.length === 0 ? (
-                <p className="text-sm text-muted-foreground px-2 leading-relaxed shrink-0">
-                  No threads yet. Start a conversation in the Arena!
-                </p>
-              ) : (
-                threadGroups.map((group) => (
-                  <div key={group.label}>
-                    <h5 className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest px-2 mb-2 mt-4">
-                      {group.label}
-                    </h5>
-                    <div className="space-y-0.5">
-                      {group.threads.map((thread) => (
-                        <ThreadItem
-                          key={thread.id}
-                          href={`/t/${thread.id}`}
-                          label={thread.title}
-                        />
-                      ))}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          ) : (
-            <div className="px-2 shrink-0">
-              <p className="text-sm text-muted-foreground mb-4 leading-relaxed">
-                Sign in to keep your threads and vote on answers.
-              </p>
-              <SignInButton mode="modal">
-                <button className="text-sm font-medium border border-border px-4 py-1.5 rounded hover:bg-secondary/50 transition-all-150">
-                  Sign in
-                </button>
-              </SignInButton>
-            </div>
-          )}
-        </div>
-
-        {/* Footer (Fixed) */}
-        <div className="p-4 border-t border-border flex items-center justify-between shrink-0 bg-background">
-          <div className="flex items-center gap-2">
-            {userId && (
-              <UserButton appearance={{ elements: { userButtonBox: "h-8 w-8" } }} />
-            )}
-          </div>
-          <ThemeToggle />
-        </div>
-      </aside>
-
-      {/* Main Content Area */}
-      <div className="flex-1 p-2 md:p-4 flex flex-col min-w-0 h-full">
-        <div className="flex-1 bg-background border border-border shadow-sm rounded-xl flex flex-col overflow-hidden min-h-0 relative">
-          {/* Top Bar */}
-          <TopBar />
-
-          {/* Page Content */}
-          <main className="flex-1 overflow-y-auto mt-14 h-full relative [&::-webkit-scrollbar]:hidden [-ms-overflow-style:none] [scrollbar-width:none]">
-            {children}
-          </main>
-        </div>
-      </div>
+function AccountControls({ signedIn }: { signedIn: boolean }) {
+  return (
+    <div className="flex items-center justify-between gap-2">
+      {signedIn ? <UserButton /> : (
+        <SignInButton mode="modal">
+          <button type="button" className="rounded-lg border border-border px-3 py-1.5 text-sm font-medium hover:bg-muted">
+            Sign in
+          </button>
+        </SignInButton>
+      )}
+      <ThemeToggle />
     </div>
   );
 }
 
-function ThreadItem({ href, label }: { href: string; label: string }) {
+export default async function ShellLayout({ children }: { children: ReactNode }) {
+  const viewer = await getArenaViewer();
+  const signedIn = !!viewer.clerkId;
+  const [groups, trial] = await Promise.all([
+    viewer.userId ? listThreadHistory(viewer.userId) : [],
+    signedIn ? guestTrial(viewer.browserHash) : null,
+  ]);
+  const guestThreadToClaim = trial?.thread?.userId === null ? trial.threadId : null;
+
   return (
-    <Link 
-      href={href}
-      className="block truncate px-2 py-1.5 rounded-md text-sm text-muted-foreground hover:text-foreground hover:bg-secondary/50 transition-all-150"
-    >
-      {label}
-    </Link>
+    <GuestVoteProvider>
+      <div className="flex h-dvh overflow-hidden bg-muted/20">
+        <aside className="hidden h-full w-[260px] shrink-0 flex-col border-r border-border bg-background md:flex">
+          <div className="px-6 py-6">
+            <Link href="/" className="font-serif text-2xl tracking-tight">LLM Arena</Link>
+          </div>
+          <div className="shrink-0 px-4 py-2"><ArenaNavigation /></div>
+          <div className="min-h-0 flex-1 overflow-y-auto px-4 pt-6">
+            <ThreadHistory groups={groups} signedIn={signedIn} />
+          </div>
+          <div className="shrink-0 border-t border-border p-4"><AccountControls signedIn={signedIn} /></div>
+        </aside>
+        <div className="flex min-w-0 flex-1 flex-col p-2 md:p-4">
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-background shadow-sm">
+            <TopBar mobileNav={
+              <div className="space-y-4">
+                <ArenaNavigation />
+                <ThreadHistory groups={groups} signedIn={signedIn} />
+                <AccountControls signedIn={signedIn} />
+              </div>
+            } />
+            {guestThreadToClaim && <ClaimGuestBattle threadId={guestThreadToClaim} />}
+            <main className="relative min-h-0 flex-1 overflow-y-auto">
+              {children}
+            </main>
+          </div>
+        </div>
+      </div>
+    </GuestVoteProvider>
   );
 }
