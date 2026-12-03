@@ -10,6 +10,7 @@
     "typecheck": "next typegen && tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",
     "test:db": "tsx --test tests/arena.integration.mts",
+    "test:upgrade": "tsx --test tests/arena-upgrade.integration.mts",
     "check:keys": "tsx scripts/check-openrouter-keys.ts",
     "benchmark": "node scripts/benchmark-streaming.mts",
     "postinstall": "prisma generate"

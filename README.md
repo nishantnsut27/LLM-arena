@@ -60,7 +60,7 @@ pnpm build
 pnpm benchmark
 ```
 
-`pnpm test:db` uses `ARENA_TEST_DATABASE_URL` and expects a disposable PostgreSQL database initialized with `pnpm exec prisma migrate deploy`. CI provisions PostgreSQL, applies the migrations, and runs the checks.
+`pnpm test:db` uses `ARENA_TEST_DATABASE_URL` and expects a disposable PostgreSQL database initialized with `pnpm exec prisma migrate deploy`. `pnpm test:upgrade` uses a separate empty database at `ARENA_UPGRADE_TEST_DATABASE_URL` to verify that baselining preserves historical answers, votes, and public links. CI runs both checks.
 
 The benchmark consumes the same three simulated provider streams in serial and in parallel. Across five local runs per mode on Node 24, median time to the last answer was **1,509 ms serial** and **701 ms parallel**. The script uses fixed synthetic delays to measure orchestration independently of live provider latency.
 
