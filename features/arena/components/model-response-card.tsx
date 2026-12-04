@@ -80,7 +80,7 @@ export function ModelResponseCard({
           </div>
         )}
         {text ? (
-          <div className={`prose prose-sm dark:prose-invert prose-pre:bg-muted prose-pre:text-muted-foreground max-w-none wrap-break-word ${status === "failed" ? "mt-3" : ""}`}>
+          <div className={`prose prose-sm dark:prose-invert prose-li:marker:text-muted-foreground prose-pre:bg-muted prose-pre:text-muted-foreground max-w-none wrap-break-word ${status === "failed" ? "mt-3" : ""}`}>
             <ReactMarkdown disallowedElements={["img"]}>{text}</ReactMarkdown>
           </div>
         ) : status === "streaming" ? (

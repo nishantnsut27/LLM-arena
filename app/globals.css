@@ -1,6 +1,9 @@
 @import "tailwindcss";
 @plugin "@tailwindcss/typography";
 
+/* Match the theme class applied by next-themes. */
+@custom-variant dark (&:where(.dark, .dark *));
+
 :root {
   /* OKLCH Light Mode (Warm Paper) */
   --background: oklch(0.96 0.014 42);
